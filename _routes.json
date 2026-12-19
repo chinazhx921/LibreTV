@@ -1,0 +1,1 @@
+{"exclude":["/js/*","/css/*","/libs/*","/image/*","/manifest.json","/robots.txt","/service-worker.js","/VERSION.txt"],"include":["/*"],"version":1}

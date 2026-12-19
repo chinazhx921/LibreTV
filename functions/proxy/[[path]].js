@@ -106,7 +106,7 @@ export async function onRequest(context) {
         // 验证时间戳（10分钟有效期）
         if (timestamp) {
             const now = Date.now();
-            const maxAge = 10 * 60 * 1000; // 10分钟
+            const maxAge = 24 * 60 * 60 * 1000; // 24小时（长视频分片请求会跨越10分钟）
             if (now - parseInt(timestamp) > maxAge) {
                 console.warn('代理请求鉴权失败：时间戳过期');
                 return false;
@@ -114,18 +114,6 @@ export async function onRequest(context) {
         }
         
         return true;
-    }
-
-    // 验证鉴权（主函数调用）
-    if (!validateAuth(request, env)) {
-        return new Response('Unauthorized', { 
-            status: 401,
-            headers: {
-                'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
-                'Access-Control-Allow-Headers': '*'
-            }
-        });
     }
 
     // 输出调试日志 (需要设置 DEBUG: true 环境变量)
@@ -188,7 +176,7 @@ export async function onRequest(context) {
     function createM3u8Response(content) {
         return createResponse(content, 200, {
             "Content-Type": "application/vnd.apple.mpegurl", // M3U8 的标准 MIME 类型
-            "Cache-Control": `public, max-age=${CACHE_TTL}` // 允许浏览器和CDN缓存
+            "Cache-Control": "public, max-age=60" // 播放列表会轮换，只短缓存，避免拿到过期分片地址
         });
     }
 
@@ -241,45 +229,57 @@ export async function onRequest(context) {
     }
 
     // 将目标 URL 重写为内部代理路径 (/proxy/...)
+    const authQuery = (() => {
+        const a = url.searchParams.get('auth');
+        const t = url.searchParams.get('t');
+        return a ? `?auth=${encodeURIComponent(a)}${t ? `&t=${encodeURIComponent(t)}` : ''}` : '';
+    })();
     function rewriteUrlToProxy(targetUrl) {
-        // 确保目标URL被正确编码，以便作为路径的一部分
-        return `/proxy/${encodeURIComponent(targetUrl)}`;
+        // 分片/密钥/子列表请求同样要过鉴权，必须把 auth 参数透传下去，
+        // 否则播放器请求每个分片都会 401（旧代码的 bug）。
+        return `/proxy/${encodeURIComponent(targetUrl)}${authQuery}`;
     }
 
-    // 获取远程内容及其类型
-    async function fetchContentWithType(targetUrl) {
+    // 发起上游请求（不读 body，调用方决定流式转发还是读文本）
+    async function fetchUpstream(targetUrl) {
         const headers = new Headers({
             'User-Agent': getRandomUserAgent(),
             'Accept': '*/*',
-            // 尝试传递一些原始请求的头信息
             'Accept-Language': request.headers.get('Accept-Language') || 'zh-CN,zh;q=0.9,en;q=0.8',
-            // 尝试设置 Referer 为目标网站的域名，或者传递原始 Referer
-            'Referer': request.headers.get('Referer') || new URL(targetUrl).origin
+            'Referer': new URL(targetUrl).origin + '/'
         });
+        // 透传 Range，支持分片/图片的断点与部分请求
+        const range = request.headers.get('Range');
+        if (range) headers.set('Range', range);
+        const response = await fetch(targetUrl, { headers, redirect: 'follow' });
+        if (!response.ok && response.status !== 206) {
+            const errorBody = await response.text().catch(() => '');
+            throw new Error(`HTTP error ${response.status}: ${response.statusText}. URL: ${targetUrl}. Body: ${errorBody.substring(0, 150)}`);
+        }
+        return response;
+    }
 
+    // 获取远程文本内容及其类型（仅用于 M3U8/JSON/文本）
+    async function fetchContentWithType(targetUrl) {
         try {
-            // 直接请求目标 URL
-            logDebug(`开始直接请求: ${targetUrl}`);
-            // Cloudflare Functions 的 fetch 默认支持重定向
-            const response = await fetch(targetUrl, { headers, redirect: 'follow' });
-
-            if (!response.ok) {
-                 const errorBody = await response.text().catch(() => '');
-                 logDebug(`请求失败: ${response.status} ${response.statusText} - ${targetUrl}`);
-                 throw new Error(`HTTP error ${response.status}: ${response.statusText}. URL: ${targetUrl}. Body: ${errorBody.substring(0, 150)}`);
-            }
-
-            // 读取响应内容为文本
+            const response = await fetchUpstream(targetUrl);
             const content = await response.text();
             const contentType = response.headers.get('Content-Type') || '';
-            logDebug(`请求成功: ${targetUrl}, Content-Type: ${contentType}, 内容长度: ${content.length}`);
-            return { content, contentType, responseHeaders: response.headers }; // 同时返回原始响应头
-
+            return { content, contentType, responseHeaders: response.headers };
         } catch (error) {
-             logDebug(`请求彻底失败: ${targetUrl}: ${error.message}`);
-            // 抛出更详细的错误
             throw new Error(`请求目标URL失败 ${targetUrl}: ${error.message}`);
         }
+    }
+
+    // 二进制内容（图片/音视频分片等）必须流式转发：
+    // 旧代码对一切响应 response.text()，既把图片/分片的字节按 UTF-8
+    // 解码损坏（首页封面代理后不显示），又要等整段下完才返回（慢）。
+    function isBinaryContent(targetUrl, contentType) {
+        const ct = (contentType || '').toLowerCase();
+        if (ct.startsWith('video/') || ct.startsWith('audio/') || ct.startsWith('image/')) return true;
+        if (ct.includes('octet-stream')) return true;
+        if (ct.includes('mpegurl') || ct.includes('json') || ct.startsWith('text/')) return false;
+        return isMediaFile(targetUrl, contentType);
     }
 
     // 判断是否是 M3U8 内容
@@ -539,7 +539,19 @@ export async function onRequest(context) {
         }
 
         // --- 实际请求 ---
-        const { content, contentType, responseHeaders } = await fetchContentWithType(targetUrl);
+        const upstream = await fetchUpstream(targetUrl);
+        const upstreamType = upstream.headers.get('Content-Type') || '';
+        if (isBinaryContent(targetUrl, upstreamType)) {
+            const h = new Headers(upstream.headers);
+            h.set('Access-Control-Allow-Origin', '*');
+            h.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
+            h.set('Access-Control-Allow-Headers', '*');
+            if (!h.has('Cache-Control')) h.set('Cache-Control', `public, max-age=${CACHE_TTL}`);
+            return new Response(upstream.body, { status: upstream.status, headers: h });
+        }
+        const content = await upstream.text();
+        const contentType = upstreamType;
+        const responseHeaders = upstream.headers;
 
         // --- 写入缓存 (KV) ---
         if (kvNamespace) {

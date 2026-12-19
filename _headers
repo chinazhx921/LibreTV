@@ -1,0 +1,8 @@
+/libs/*
+  Cache-Control: public, max-age=604800, immutable
+/js/*
+  Cache-Control: public, max-age=86400
+/css/*
+  Cache-Control: public, max-age=86400
+/image/*
+  Cache-Control: public, max-age=604800
